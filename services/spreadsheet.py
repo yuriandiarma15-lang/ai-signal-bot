@@ -1,10 +1,10 @@
+
 import os
 import json
 import logging
 import threading
 
 import gspread
-
 from oauth2client.service_account import ServiceAccountCredentials
 
 from config.settings import SPREADSHEET_ID
@@ -35,9 +35,7 @@ if not google_credentials_raw:
     )
 
 try:
-    google_credentials = json.loads(
-        google_credentials_raw
-    )
+    google_credentials = json.loads(google_credentials_raw)
 except json.JSONDecodeError as exc:
     raise RuntimeError(
         "GOOGLE_CREDENTIALS bukan JSON yang valid."
@@ -65,16 +63,94 @@ if not SPREADSHEET_ID:
         "SPREADSHEET_ID belum diset di Environment Variables."
     )
 
-spreadsheet = client.open_by_key(
-    SPREADSHEET_ID
-)
+spreadsheet = client.open_by_key(SPREADSHEET_ID)
 
+# Worksheet pertama tetap digunakan untuk Members.
 sheet = spreadsheet.sheet1
 
 logger.info(
     "[SHEET] Koneksi Google Sheets berhasil. Worksheet: %s",
     sheet.title,
 )
+
+
+# =========================================================
+# GENERIC WORKSHEET READER
+# =========================================================
+
+def _read_worksheet_records(worksheet):
+    """
+    Membaca worksheet menjadi list dictionary.
+    Header dikonversi ke lowercase dan spasi dibersihkan.
+    """
+
+    values = worksheet.get_all_values()
+
+    if not values:
+        return []
+
+    headers = [
+        str(value).strip().lower()
+        for value in values[0]
+    ]
+
+    last_used = len(headers)
+
+    for column_index in range(last_used - 1, -1, -1):
+
+        header_empty = not headers[column_index]
+
+        column_data_empty = all(
+            len(row) <= column_index
+            or not str(row[column_index]).strip()
+            for row in values[1:]
+        )
+
+        if header_empty and column_data_empty:
+            last_used -= 1
+        else:
+            break
+
+    headers = headers[:last_used]
+
+    if not headers:
+        return []
+
+    unique_headers = []
+    seen_headers = set()
+
+    for index, header in enumerate(headers, start=1):
+
+        if not header:
+            header = f"_column_{index}"
+
+        base_header = header
+        suffix = 2
+
+        while header in seen_headers:
+            header = f"{base_header}_{suffix}"
+            suffix += 1
+
+        seen_headers.add(header)
+        unique_headers.append(header)
+
+    records = []
+
+    for row in values[1:]:
+
+        row = row[:last_used]
+
+        if not any(str(value).strip() for value in row):
+            continue
+
+        if len(row) < last_used:
+            row += [""] * (last_used - len(row))
+
+        records.append(
+            dict(zip(unique_headers, row))
+        )
+
+    return records
 
 
 # =========================================================
@@ -85,86 +161,18 @@ def get_members():
     """
     Mengambil data member dari worksheet pertama.
 
-    Header kosong dan duplikat ditangani otomatis.
-    Kolom D (broker) juga dipetakan ke paket.
+    Worksheet Members tidak diubah.
+    Kolom broker tetap dipetakan ke paket.
     """
 
     try:
-        values = sheet.get_all_values()
 
-        if not values:
-            logger.warning("[SHEET] Worksheet kosong.")
-            return []
+        members = _read_worksheet_records(sheet)
 
-        headers = [
-            str(value).strip()
-            for value in values[0]
-        ]
+        for member in members:
 
-        last_used = len(headers)
-
-        for column_index in range(last_used - 1, -1, -1):
-
-            header_empty = not headers[column_index]
-
-            column_data_empty = all(
-                len(row) <= column_index
-                or not str(row[column_index]).strip()
-                for row in values[1:]
-            )
-
-            if header_empty and column_data_empty:
-                last_used -= 1
-            else:
-                break
-
-        headers = headers[:last_used]
-
-        if not headers:
-            logger.warning(
-                "[SHEET] Header tidak ditemukan."
-            )
-            return []
-
-        unique_headers = []
-        seen_headers = set()
-
-        for index, header in enumerate(headers, start=1):
-
-            if not header:
-                header = f"_column_{index}"
-
-            base_header = header
-            suffix = 2
-
-            while header in seen_headers:
-                header = f"{base_header}_{suffix}"
-                suffix += 1
-
-            seen_headers.add(header)
-            unique_headers.append(header)
-
-        members = []
-
-        for row_number, row in enumerate(values[1:], start=2):
-
-            row = row[:last_used]
-
-            if not any(str(value).strip() for value in row):
-                continue
-
-            if len(row) < last_used:
-                row += [""] * (last_used - len(row))
-
-            member = dict(
-                zip(unique_headers, row)
-            )
-
-            # Kolom D berisi nama paket.
             if not member.get("paket"):
                 member["paket"] = member.get("broker", "")
-
-            members.append(member)
 
         logger.info(
             "[SHEET] Berhasil membaca %s member.",
@@ -174,9 +182,76 @@ def get_members():
         return members
 
     except Exception:
+
         logger.exception(
             "[SHEET] Gagal mengambil data member."
         )
+
+        raise
+
+
+# =========================================================
+# GET TRIALS
+# =========================================================
+
+TRIALS_SHEET = "Trials"
+
+TRIALS_HEADERS = [
+    "telegram_id",
+    "username",
+    "nama",
+    "trial_started",
+    "trial_expired",
+    "status",
+    "notified",
+]
+
+
+def get_trials():
+    """
+    Mengambil data trial dari worksheet Trials.
+
+    Struktur worksheet yang digunakan:
+
+    telegram_id
+    username
+    nama
+    trial_started
+    trial_expired
+    status
+    notified
+
+    Tidak membuat ulang worksheet jika belum ditemukan.
+    """
+
+    try:
+
+        ws = spreadsheet.worksheet(TRIALS_SHEET)
+
+        trials = _read_worksheet_records(ws)
+
+        logger.info(
+            "[SHEET] Berhasil membaca %s data trial.",
+            len(trials),
+        )
+
+        return trials
+
+    except gspread.WorksheetNotFound:
+
+        logger.error(
+            "[SHEET] Worksheet '%s' tidak ditemukan.",
+            TRIALS_SHEET,
+        )
+
+        raise
+
+    except Exception:
+
+        logger.exception(
+            "[SHEET] Gagal mengambil data Trials."
+        )
+
         raise
 
 
@@ -202,6 +277,7 @@ _SIGNAL_USAGE_LOCK = threading.Lock()
 def get_signal_usage_sheet():
 
     try:
+
         ws = spreadsheet.worksheet(
             SIGNAL_USAGE_SHEET
         )
