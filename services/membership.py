@@ -1,10 +1,15 @@
-from datetime import datetime
+
+from datetime import datetime, date
+from zoneinfo import ZoneInfo
 import time
 import logging
 
 import gspread
 
-from services.spreadsheet import get_members
+from services.spreadsheet import (
+    get_members,
+    get_trials,
+)
 
 
 # =========================================================
@@ -13,6 +18,8 @@ from services.spreadsheet import get_members
 
 DATE_FORMAT = "%d-%m-%Y"
 
+JAKARTA_TZ = ZoneInfo("Asia/Jakarta")
+
 logger = logging.getLogger(__name__)
 
 
@@ -20,15 +27,12 @@ logger = logging.getLogger(__name__)
 # PACKAGE ACCESS
 # =========================================================
 
-# Paket yang mendapatkan fitur Fundamental + Combined AI
 PREMIUM_PACKAGES = {
     "6 bulan",
     "12 bulan",
     "lifetime",
 }
 
-
-# Paket yang hanya mendapatkan AI SMC
 BASIC_PACKAGES = {
     "1 bulan",
     "mitra hfm",
@@ -40,16 +44,6 @@ BASIC_PACKAGES = {
 # =========================================================
 
 def normalize_package(package):
-    """
-    Menormalisasi nama paket dari Google Sheet.
-
-    Contoh:
-    '1 Bulan'   -> '1 bulan'
-    '6 BULAN'   -> '6 bulan'
-    '12 Bulan'  -> '12 bulan'
-    'Lifetime'  -> 'lifetime'
-    'MITRA HFM' -> 'mitra hfm'
-    """
 
     if package is None:
         return ""
@@ -58,20 +52,19 @@ def normalize_package(package):
 
 
 # =========================================================
+# NORMALIZE STATUS
+# =========================================================
+
+def normalize_status(status):
+
+    return str(status or "").strip().upper()
+
+
+# =========================================================
 # CHECK FUNDAMENTAL ACCESS
 # =========================================================
 
 def has_fundamental_access(member):
-    """
-    Menentukan apakah member boleh menggunakan
-    fitur Fundamental.
-
-    1 Bulan    -> NO
-    MITRA HFM  -> NO
-    6 Bulan    -> YES
-    12 Bulan   -> YES
-    Lifetime   -> YES
-    """
 
     if not member:
         return False
@@ -91,9 +84,6 @@ def has_fundamental_access(member):
 # =========================================================
 
 def has_combined_access(member):
-    """
-    Combined AI mengikuti akses Fundamental.
-    """
 
     return has_fundamental_access(member)
 
@@ -103,9 +93,6 @@ def has_combined_access(member):
 # =========================================================
 
 def has_smc_access(member):
-    """
-    Semua member ACTIVE mendapatkan akses AI SMC.
-    """
 
     if not member:
         return False
@@ -116,78 +103,84 @@ def has_smc_access(member):
 
 
 # =========================================================
-# GET MEMBERS WITH RETRY
+# GET SHEET DATA WITH RETRY
 # =========================================================
 
-def _get_members_with_retry(
+def _get_data_with_retry(
+    getter,
+    label,
     max_retries=3,
-    retry_delay=2
+    retry_delay=2,
 ):
     """
-    Mengambil member dari Google Sheets.
-
-    Jika Google Sheets mengalami error sementara
-    seperti HTTP 503, lakukan retry otomatis.
+    Mengambil data Google Sheets dengan retry.
     """
 
     for attempt in range(1, max_retries + 1):
 
         try:
 
-            return get_members()
+            return getter()
 
-        except gspread.exceptions.APIError as e:
+        except gspread.exceptions.APIError as exc:
 
             logger.warning(
-                "Google Sheets error | attempt=%s/%s | error=%s",
+                "%s Google Sheets error | attempt=%s/%s | %s",
+                label,
                 attempt,
                 max_retries,
-                e
+                exc,
             )
 
             if attempt < max_retries:
 
-                delay = retry_delay * attempt
-
-                logger.info(
-                    "Retry Google Sheets dalam %s detik...",
-                    delay
-                )
-
-                time.sleep(delay)
-
-            else:
-
-                logger.error(
-                    "Google Sheets gagal setelah %s percobaan.",
-                    max_retries
+                time.sleep(
+                    retry_delay * attempt
                 )
 
         except Exception:
 
             logger.exception(
-                "Unexpected error saat mengambil member."
+                "%s gagal mengambil data.",
+                label,
             )
 
-            break
+            if attempt < max_retries:
+
+                time.sleep(
+                    retry_delay * attempt
+                )
+
+    logger.error(
+        "%s gagal setelah %s percobaan.",
+        label,
+        max_retries,
+    )
 
     return None
 
 
+def _get_members_with_retry():
+
+    return _get_data_with_retry(
+        get_members,
+        "MEMBERS",
+    )
+
+
+def _get_trials_with_retry():
+
+    return _get_data_with_retry(
+        get_trials,
+        "TRIALS",
+    )
+
+
 # =========================================================
-# PARSE EXPIRED DATE
+# PARSE MEMBERSHIP EXPIRED DATE
 # =========================================================
 
 def _parse_expired_date(value):
-    """
-    Mengubah nilai expired menjadi datetime.
-
-    Return:
-        datetime
-        None
-
-    Lifetime dapat diproses tanpa tanggal expired.
-    """
 
     if value is None:
         return None
@@ -201,7 +194,7 @@ def _parse_expired_date(value):
 
         return datetime.strptime(
             value,
-            DATE_FORMAT
+            DATE_FORMAT,
         )
 
     except ValueError:
@@ -210,13 +203,91 @@ def _parse_expired_date(value):
 
 
 # =========================================================
+# PARSE TRIAL DATETIME
+# =========================================================
+
+def _parse_trial_datetime(value):
+    """
+    Membaca waktu trial dari Google Sheets.
+
+    Mendukung beberapa format umum:
+    - 26-12-2026 10:30:00
+    - 26/12/2026 10:30:00
+    - 2026-12-26 10:30:00
+    - ISO 8601
+    - ISO 8601 dengan timezone
+
+    Jika waktu tidak memiliki timezone,
+    dianggap sebagai waktu Asia/Jakarta.
+    """
+
+    if value is None:
+        return None
+
+    value = str(value).strip()
+
+    if not value:
+        return None
+
+    formats = [
+        "%d-%m-%Y %H:%M:%S",
+        "%d-%m-%Y %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d",
+    ]
+
+    parsed = None
+
+    for fmt in formats:
+
+        try:
+
+            parsed = datetime.strptime(
+                value,
+                fmt,
+            )
+
+            break
+
+        except ValueError:
+            continue
+
+    if parsed is None:
+
+        try:
+
+            parsed = datetime.fromisoformat(
+                value.replace("Z", "+00:00")
+            )
+
+        except ValueError:
+
+            logger.warning(
+                "Format waktu trial tidak dikenali: %s",
+                value,
+            )
+
+            return None
+
+    if parsed.tzinfo is None:
+
+        parsed = parsed.replace(
+            tzinfo=JAKARTA_TZ
+        )
+
+    return parsed.astimezone(
+        JAKARTA_TZ
+    )
+
+
+# =========================================================
 # IS LIFETIME PACKAGE
 # =========================================================
 
 def is_lifetime_package(package):
-    """
-    Mengecek apakah paket adalah Lifetime.
-    """
 
     return (
         normalize_package(package)
@@ -225,40 +296,157 @@ def is_lifetime_package(package):
 
 
 # =========================================================
+# FIND LATEST VALID PAID MEMBERSHIP
+# =========================================================
+
+def _find_paid_membership(user_rows):
+    """
+    Mengambil membership ACTIVE yang masih berlaku.
+
+    Membership tidak aktif atau expired tidak boleh
+    mengalahkan membership ACTIVE yang masih berlaku.
+    """
+
+    now = datetime.now(JAKARTA_TZ)
+    today = now.date()
+
+    valid = []
+
+    for row in user_rows:
+
+        package = normalize_package(
+            row.get("paket")
+            or row.get("broker", "")
+        )
+
+        status = normalize_status(
+            row.get("status")
+        )
+
+        if status != "ACTIVE":
+            continue
+
+        if is_lifetime_package(package):
+
+            valid.append(
+                (datetime.max, row)
+            )
+
+            continue
+
+        expired = _parse_expired_date(
+            row.get("expired", "")
+        )
+
+        if expired is None:
+            continue
+
+        # Mempertahankan aturan membership sebelumnya:
+        # expired harus lebih besar dari tanggal hari ini.
+        if expired.date() > today:
+
+            valid.append(
+                (
+                    expired.replace(tzinfo=JAKARTA_TZ),
+                    row,
+                )
+            )
+
+    if not valid:
+        return None
+
+    return max(
+        valid,
+        key=lambda item: item[0],
+    )[1]
+
+
+# =========================================================
+# FIND ACTIVE TRIAL
+# =========================================================
+
+def _find_active_trial(user_rows):
+    """
+    Mengambil trial yang statusnya ACTIVE dan
+    trial_expired masih lebih besar dari waktu sekarang.
+    """
+
+    now = datetime.now(JAKARTA_TZ)
+
+    valid_trials = []
+
+    for trial in user_rows:
+
+        status = normalize_status(
+            trial.get("status")
+        )
+
+        if status != "ACTIVE":
+            continue
+
+        expired = _parse_trial_datetime(
+            trial.get("trial_expired")
+        )
+
+        if expired is None:
+            continue
+
+        if expired > now:
+
+            valid_trials.append(
+                (expired, trial)
+            )
+
+    if not valid_trials:
+        return None
+
+    return max(
+        valid_trials,
+        key=lambda item: item[0],
+    )[1]
+
+
+# =========================================================
+# BUILD MEMBER RESULT
+# =========================================================
+
+def _build_member_result(
+    package,
+    expired,
+    username="",
+    data=None,
+    access_type="membership",
+):
+    return {
+        "found": True,
+        "active": True,
+        "expired": expired,
+        "package": package,
+        "username": username,
+        "access_type": access_type,
+        "data": data or {},
+    }
+
+
+# =========================================================
 # CHECK MEMBER
 # =========================================================
 
 def check_member(telegram_id):
     """
-    Mengecek membership berdasarkan telegram_id.
+    Memeriksa akses berdasarkan Telegram ID.
 
-    Return aktif:
+    Urutan:
+    1. Membership berbayar ACTIVE.
+    2. Trial ACTIVE.
+    3. Riwayat membership/trial ditemukan tetapi tidak aktif.
+    4. User tidak ditemukan.
 
-    {
-        "found": True,
-        "active": True,
-        "expired": "...",
-        "package": "...",
-        "username": "...",
-        "data": {...}
-    }
-
-    Return jika Google Sheet gagal:
-
-    {
-        "found": False,
-        "active": False,
-        "expired": None,
-        "package": None,
-        "error": "spreadsheet_unavailable"
-    }
+    Trial memiliki benefit setara paket 1 Bulan.
+    Trial tidak mendapat akses Fundamental atau Combined AI.
     """
 
     members = _get_members_with_retry()
-
-    # =====================================================
-    # GOOGLE SHEETS GAGAL
-    # =====================================================
 
     if members is None:
 
@@ -267,193 +455,138 @@ def check_member(telegram_id):
             "active": False,
             "expired": None,
             "package": None,
-            "error": "spreadsheet_unavailable"
+            "error": "spreadsheet_unavailable",
         }
 
-    # =====================================================
-    # CARI USER
-    # =====================================================
+    trials = _get_trials_with_retry()
 
-    user_rows = []
-
-    for member in members:
-
-        sheet_id = str(
-            member.get(
-                "telegram_id",
-                ""
-            )
-        ).strip()
-
-        if sheet_id == str(telegram_id):
-
-            user_rows.append(member)
-
-    # =====================================================
-    # USER BELUM ADA
-    # =====================================================
-
-    if not user_rows:
+    if trials is None:
 
         return {
             "found": False,
             "active": False,
             "expired": None,
-            "package": None
+            "package": None,
+            "error": "spreadsheet_unavailable",
         }
 
+    telegram_id = str(telegram_id).strip()
+
+    member_rows = [
+        row
+        for row in members
+        if str(row.get("telegram_id", "")).strip() == telegram_id
+    ]
+
+    trial_rows = [
+        row
+        for row in trials
+        if str(row.get("telegram_id", "")).strip() == telegram_id
+    ]
+
     # =====================================================
-    # CARI DATA VALID
+    # ACTIVE PAID MEMBERSHIP
     # =====================================================
 
-    valid_rows = []
+    paid_member = _find_paid_membership(
+        member_rows
+    )
 
-    for row in user_rows:
+    if paid_member:
 
-        package = normalize_package(
-            row.get("paket") or row.get("broker", "")
+        package = (
+            paid_member.get("paket")
+            or paid_member.get("broker", "")
         )
 
-        status = str(
-            row.get(
-                "status",
-                ""
-            )
-        ).strip().upper()
-
-        # =================================================
-        # LIFETIME
-        # =================================================
-
-        if (
-            package == "lifetime"
-            and
-            status == "ACTIVE"
-        ):
-
-            valid_rows.append(
-                (
-                    datetime.max,
-                    row
-                )
-            )
-
-            continue
-
-        # =================================================
-        # MEMBERSHIP NORMAL
-        # =================================================
-
-        expired = _parse_expired_date(
-            row.get(
-                "expired",
-                ""
-            )
+        return _build_member_result(
+            package=package,
+            expired=paid_member.get("expired", ""),
+            username=paid_member.get("username", ""),
+            data=paid_member,
+            access_type="membership",
         )
 
-        if expired is not None:
+    # =====================================================
+    # ACTIVE TRIAL
+    # =====================================================
 
-            valid_rows.append(
-                (
-                    expired,
-                    row
-                )
+    active_trial = _find_active_trial(
+        trial_rows
+    )
+
+    if active_trial:
+
+        return _build_member_result(
+            package="1 bulan",
+            expired=active_trial.get("trial_expired", ""),
+            username=active_trial.get("username", ""),
+            data=active_trial,
+            access_type="trial",
+        )
+
+    # =====================================================
+    # HISTORY FOUND BUT EXPIRED / INACTIVE
+    # =====================================================
+
+    if member_rows or trial_rows:
+
+        latest_member = None
+
+        if member_rows:
+
+            latest_member = member_rows[-1]
+
+        latest_trial = None
+
+        if trial_rows:
+
+            latest_trial = trial_rows[-1]
+
+        if latest_member:
+
+            package = (
+                latest_member.get("paket")
+                or latest_member.get("broker", "")
             )
 
-    # =====================================================
-    # DATA TIDAK VALID
-    # =====================================================
-
-    if not valid_rows:
+            return {
+                "found": True,
+                "active": False,
+                "expired": latest_member.get("expired"),
+                "package": package,
+                "username": latest_member.get("username", ""),
+                "access_type": "membership",
+                "data": latest_member,
+            }
 
         return {
             "found": True,
             "active": False,
-            "expired": None,
-            "package": None
+            "expired": (
+                latest_trial.get("trial_expired")
+                if latest_trial
+                else None
+            ),
+            "package": "1 bulan",
+            "username": (
+                latest_trial.get("username", "")
+                if latest_trial
+                else ""
+            ),
+            "access_type": "trial",
+            "data": latest_trial or {},
         }
 
     # =====================================================
-    # AMBIL MEMBERSHIP TERBARU
-    # =====================================================
-
-    latest_date, latest = max(
-        valid_rows,
-        key=lambda x: x[0]
-    )
-
-    today = datetime.now().date()
-
-    status = str(
-        latest.get(
-            "status",
-            ""
-        )
-    ).strip().upper()
-
-    package = latest.get("paket") or latest.get("broker", "")
-
-    # =====================================================
-    # LIFETIME ACTIVE
-    # =====================================================
-
-    if (
-        is_lifetime_package(package)
-        and
-        status == "ACTIVE"
-    ):
-
-        return {
-            "found": True,
-            "active": True,
-            "expired": latest.get(
-                "expired",
-                ""
-            ),
-            "package": package,
-            "username": latest.get(
-                "username",
-                ""
-            ),
-            "data": latest
-        }
-
-    # =====================================================
-    # MEMBER ACTIVE
-    # =====================================================
-
-    if (
-        latest_date.date() > today
-        and
-        status == "ACTIVE"
-    ):
-
-        return {
-            "found": True,
-            "active": True,
-            "expired": latest.get("expired"),
-            "package": package,
-            "username": latest.get(
-                "username",
-                ""
-            ),
-            "data": latest
-        }
-
-    # =====================================================
-    # MEMBER EXPIRED / INACTIVE
+    # NOT FOUND
     # =====================================================
 
     return {
-        "found": True,
+        "found": False,
         "active": False,
-        "expired": latest.get("expired"),
-        "package": package,
-        "username": latest.get(
-            "username",
-            ""
-        ),
-        "data": latest
+        "expired": None,
+        "package": None,
     }
 
 
@@ -463,151 +596,113 @@ def check_member(telegram_id):
 
 def get_active_members():
     """
-    Mengambil semua member yang masih ACTIVE.
+    Mengambil gabungan:
+    - Membership berbayar yang masih ACTIVE.
+    - Trial yang masih ACTIVE.
 
-    Lifetime juga dianggap ACTIVE tanpa
-    memperhatikan tanggal expired.
+    Trial dikembalikan dengan package = '1 bulan'
+    agar benefit-nya sama dengan paket 1 Bulan.
     """
 
     members = _get_members_with_retry()
 
-    # =====================================================
-    # GOOGLE SHEETS GAGAL
-    # =====================================================
-
     if members is None:
 
         logger.error(
-            "Tidak bisa mengambil active members "
-            "karena Google Sheets unavailable."
+            "Tidak bisa mengambil Members dari Google Sheets."
         )
 
         return None
 
-    checked = {}
+    trials = _get_trials_with_retry()
+
+    if trials is None:
+
+        logger.error(
+            "Tidak bisa mengambil Trials dari Google Sheets."
+        )
+
+        return None
+
+    grouped_members = {}
 
     for member in members:
 
         telegram_id = str(
-            member.get(
-                "telegram_id",
-                ""
-            )
+            member.get("telegram_id", "")
         ).strip()
 
         if not telegram_id:
             continue
 
-        package = normalize_package(
-            member.get("paket") or member.get("broker", "")
-        )
+        grouped_members.setdefault(
+            telegram_id,
+            [],
+        ).append(member)
 
-        status = str(
-            member.get(
-                "status",
-                ""
-            )
-        ).strip().upper()
+    grouped_trials = {}
 
-        # =================================================
-        # LIFETIME
-        # =================================================
+    for trial in trials:
 
-        if (
-            package == "lifetime"
-            and
-            status == "ACTIVE"
-        ):
+        telegram_id = str(
+            trial.get("telegram_id", "")
+        ).strip()
 
-            checked[telegram_id] = (
-                datetime.max,
-                member
-            )
-
+        if not telegram_id:
             continue
 
-        # =================================================
-        # NORMAL MEMBERSHIP
-        # =================================================
+        grouped_trials.setdefault(
+            telegram_id,
+            [],
+        ).append(trial)
 
-        expired = _parse_expired_date(
-            member.get(
-                "expired",
-                ""
-            )
-        )
-
-        if expired is None:
-            continue
-
-        # =================================================
-        # AMBIL EXPIRED TERBARU
-        # =================================================
-
-        if telegram_id not in checked:
-
-            checked[telegram_id] = (
-                expired,
-                member
-            )
-
-        else:
-
-            old_expired = checked[telegram_id][0]
-
-            if expired > old_expired:
-
-                checked[telegram_id] = (
-                    expired,
-                    member
-                )
-
-    # =====================================================
-    # FILTER ACTIVE
-    # =====================================================
+    all_ids = (
+        set(grouped_members.keys())
+        | set(grouped_trials.keys())
+    )
 
     result = []
 
-    today = datetime.now().date()
+    for telegram_id in all_ids:
 
-    for expired, member in checked.values():
-
-        status = str(
-            member.get(
-                "status",
-                ""
-            )
-        ).strip().upper()
-
-        package = normalize_package(
-            member.get("paket") or member.get("broker", "")
+        paid_member = _find_paid_membership(
+            grouped_members.get(telegram_id, [])
         )
 
-        # =================================================
-        # LIFETIME
-        # =================================================
+        if paid_member:
 
-        if (
-            package == "lifetime"
-            and
-            status == "ACTIVE"
-        ):
+            paid_member = dict(paid_member)
 
-            result.append(member)
+            paid_member["active"] = True
+            paid_member["package"] = (
+                paid_member.get("paket")
+                or paid_member.get("broker", "")
+            )
+            paid_member["access_type"] = "membership"
+
+            result.append(paid_member)
 
             continue
 
-        # =================================================
-        # NORMAL ACTIVE
-        # =================================================
+        active_trial = _find_active_trial(
+            grouped_trials.get(telegram_id, [])
+        )
 
-        if (
-            expired.date() > today
-            and
-            status == "ACTIVE"
-        ):
+        if active_trial:
 
-            result.append(member)
+            trial_member = dict(active_trial)
+
+            trial_member["active"] = True
+            trial_member["package"] = "1 bulan"
+            trial_member["paket"] = "1 bulan"
+            trial_member["access_type"] = "trial"
+
+            result.append(trial_member)
+
+    logger.info(
+        "ACTIVE ACCESS | total=%s",
+        len(result),
+    )
 
     return result
 
@@ -618,13 +713,13 @@ def get_active_members():
 
 def get_manual_signal_limit(member):
     """
-    Paket yang boleh request manual signal:
+    Aturan kuota tetap seperti sebelumnya.
 
-    1 Tahun / 12 Bulan: 2 kali per hari
-    3 Tahun / 36 Bulan: 5 kali per hari
+    1 Tahun / 12 Bulan: 2 kali per hari.
+    3 Tahun / 36 Bulan: 5 kali per hari.
 
-    Paket 1 Bulan dan 6 Bulan tidak mendapat akses.
-    Admin ditangani terpisah di handler signal.py.
+    1 Bulan dan trial tidak mendapatkan kuota.
+    Admin tetap ditangani terpisah di handlers/signal.py.
     """
 
     if not member or not member.get("active", False):
