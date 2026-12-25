@@ -1,5 +1,5 @@
 
-from datetime import datetime, date
+from datetime import datetime
 from zoneinfo import ZoneInfo
 import time
 import logging
@@ -72,6 +72,10 @@ def has_fundamental_access(member):
     if not member.get("active", False):
         return False
 
+    # Trial tidak mendapat Fundamental AI.
+    if member.get("is_trial", False):
+        return False
+
     package = normalize_package(
         member.get("package", "")
     )
@@ -97,9 +101,7 @@ def has_smc_access(member):
     if not member:
         return False
 
-    return bool(
-        member.get("active", False)
-    )
+    return bool(member.get("active", False))
 
 
 # =========================================================
@@ -112,9 +114,6 @@ def _get_data_with_retry(
     max_retries=3,
     retry_delay=2,
 ):
-    """
-    Mengambil data Google Sheets dengan retry.
-    """
 
     for attempt in range(1, max_retries + 1):
 
@@ -207,19 +206,6 @@ def _parse_expired_date(value):
 # =========================================================
 
 def _parse_trial_datetime(value):
-    """
-    Membaca waktu trial dari Google Sheets.
-
-    Mendukung beberapa format umum:
-    - 26-12-2026 10:30:00
-    - 26/12/2026 10:30:00
-    - 2026-12-26 10:30:00
-    - ISO 8601
-    - ISO 8601 dengan timezone
-
-    Jika waktu tidak memiliki timezone,
-    dianggap sebagai waktu Asia/Jakarta.
-    """
 
     if value is None:
         return None
@@ -300,12 +286,6 @@ def is_lifetime_package(package):
 # =========================================================
 
 def _find_paid_membership(user_rows):
-    """
-    Mengambil membership ACTIVE yang masih berlaku.
-
-    Membership tidak aktif atau expired tidak boleh
-    mengalahkan membership ACTIVE yang masih berlaku.
-    """
 
     now = datetime.now(JAKARTA_TZ)
     today = now.date()
@@ -329,7 +309,7 @@ def _find_paid_membership(user_rows):
         if is_lifetime_package(package):
 
             valid.append(
-                (datetime.max, row)
+                (datetime.max.replace(tzinfo=JAKARTA_TZ), row)
             )
 
             continue
@@ -341,8 +321,6 @@ def _find_paid_membership(user_rows):
         if expired is None:
             continue
 
-        # Mempertahankan aturan membership sebelumnya:
-        # expired harus lebih besar dari tanggal hari ini.
         if expired.date() > today:
 
             valid.append(
@@ -366,10 +344,6 @@ def _find_paid_membership(user_rows):
 # =========================================================
 
 def _find_active_trial(user_rows):
-    """
-    Mengambil trial yang statusnya ACTIVE dan
-    trial_expired masih lebih besar dari waktu sekarang.
-    """
 
     now = datetime.now(JAKARTA_TZ)
 
@@ -417,6 +391,7 @@ def _build_member_result(
     data=None,
     access_type="membership",
 ):
+
     return {
         "found": True,
         "active": True,
@@ -424,6 +399,7 @@ def _build_member_result(
         "package": package,
         "username": username,
         "access_type": access_type,
+        "is_trial": access_type == "trial",
         "data": data or {},
     }
 
@@ -433,18 +409,6 @@ def _build_member_result(
 # =========================================================
 
 def check_member(telegram_id):
-    """
-    Memeriksa akses berdasarkan Telegram ID.
-
-    Urutan:
-    1. Membership berbayar ACTIVE.
-    2. Trial ACTIVE.
-    3. Riwayat membership/trial ditemukan tetapi tidak aktif.
-    4. User tidak ditemukan.
-
-    Trial memiliki benefit setara paket 1 Bulan.
-    Trial tidak mendapat akses Fundamental atau Combined AI.
-    """
 
     members = _get_members_with_retry()
 
@@ -518,7 +482,7 @@ def check_member(telegram_id):
     if active_trial:
 
         return _build_member_result(
-            package="1 bulan",
+            package="Trial 60 Menit",
             expired=active_trial.get("trial_expired", ""),
             username=active_trial.get("username", ""),
             data=active_trial,
@@ -531,19 +495,9 @@ def check_member(telegram_id):
 
     if member_rows or trial_rows:
 
-        latest_member = None
-
         if member_rows:
 
             latest_member = member_rows[-1]
-
-        latest_trial = None
-
-        if trial_rows:
-
-            latest_trial = trial_rows[-1]
-
-        if latest_member:
 
             package = (
                 latest_member.get("paket")
@@ -557,25 +511,21 @@ def check_member(telegram_id):
                 "package": package,
                 "username": latest_member.get("username", ""),
                 "access_type": "membership",
+                "is_trial": False,
                 "data": latest_member,
             }
+
+        latest_trial = trial_rows[-1]
 
         return {
             "found": True,
             "active": False,
-            "expired": (
-                latest_trial.get("trial_expired")
-                if latest_trial
-                else None
-            ),
-            "package": "1 bulan",
-            "username": (
-                latest_trial.get("username", "")
-                if latest_trial
-                else ""
-            ),
+            "expired": latest_trial.get("trial_expired"),
+            "package": "Trial 60 Menit",
+            "username": latest_trial.get("username", ""),
             "access_type": "trial",
-            "data": latest_trial or {},
+            "is_trial": True,
+            "data": latest_trial,
         }
 
     # =====================================================
@@ -587,6 +537,7 @@ def check_member(telegram_id):
         "active": False,
         "expired": None,
         "package": None,
+        "is_trial": False,
     }
 
 
@@ -595,14 +546,6 @@ def check_member(telegram_id):
 # =========================================================
 
 def get_active_members():
-    """
-    Mengambil gabungan:
-    - Membership berbayar yang masih ACTIVE.
-    - Trial yang masih ACTIVE.
-
-    Trial dikembalikan dengan package = '1 bulan'
-    agar benefit-nya sama dengan paket 1 Bulan.
-    """
 
     members = _get_members_with_retry()
 
@@ -674,11 +617,14 @@ def get_active_members():
             paid_member = dict(paid_member)
 
             paid_member["active"] = True
+
             paid_member["package"] = (
                 paid_member.get("paket")
                 or paid_member.get("broker", "")
             )
+
             paid_member["access_type"] = "membership"
+            paid_member["is_trial"] = False
 
             result.append(paid_member)
 
@@ -693,9 +639,10 @@ def get_active_members():
             trial_member = dict(active_trial)
 
             trial_member["active"] = True
-            trial_member["package"] = "1 bulan"
-            trial_member["paket"] = "1 bulan"
+            trial_member["package"] = "Trial 60 Menit"
+            trial_member["paket"] = "Trial 60 Menit"
             trial_member["access_type"] = "trial"
+            trial_member["is_trial"] = True
 
             result.append(trial_member)
 
@@ -712,15 +659,6 @@ def get_active_members():
 # =========================================================
 
 def get_manual_signal_limit(member):
-    """
-    Aturan kuota tetap seperti sebelumnya.
-
-    1 Tahun / 12 Bulan: 2 kali per hari.
-    3 Tahun / 36 Bulan: 5 kali per hari.
-
-    1 Bulan dan trial tidak mendapatkan kuota.
-    Admin tetap ditangani terpisah di handlers/signal.py.
-    """
 
     if not member or not member.get("active", False):
         return 0
